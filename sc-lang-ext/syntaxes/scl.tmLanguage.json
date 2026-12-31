@@ -62,7 +62,7 @@
           "name": "storage.modifier.scl"
         },
         {
-          "match": "\\b(if|else|while|until|clone|for|function)\\b",
+          "match": "\\b(if|else|while|until|clone|for|function|struct|return)\\b",
           "name": "keyword.control.scl"
         },
         {

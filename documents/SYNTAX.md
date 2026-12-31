@@ -163,7 +163,7 @@ if (a != b) looks_sayforsecs("a != b", 0.5)
 else looks_sayforsecs("a == b", 0.5)
 ```
 
-## 函数（暂不支持返回值）
+## 函数
 
 ```scl
 /**
@@ -178,6 +178,54 @@ function test_function(a, b) {
 
 test_function("Hello world", inf)
 ```
+
+### 返回值
+
+函数可以在参数列表后声明返回类型，使用 `return` 语句返回值：
+
+```scl
+// 返回单个值（var）
+function sum(a, b) var {
+    return a + b;
+}
+
+const c = sum(1, 2);  // c = 3
+
+// 不返回值（默认，可写 const 或省略）
+function greet(name) {
+    looks_say("Hello, " .. name);
+}
+```
+
+返回类型说明：
+- `var`：返回单个值。编译器会创建一个返回值变量，函数内部通过 `return` 设置该变量并停止脚本，调用方在调用后读取该变量。
+- `const` 或省略：不返回值，函数作为纯过程执行。
+- `struct TypeName`：返回结构体（多个值），每个字段对应一个返回值变量。
+
+### 结构体类型参数
+
+函数参数可以声明为结构体类型，编译器会自动将结构体展开为独立的参数：
+
+```scl
+struct Point {
+    var x, y = 0;
+}
+
+struct Point a = (1, 2);
+
+// 函数参数声明为 struct Point 类型
+function distance(struct Point point) {
+    // point.x 和 point.y 会作为独立的 Scratch 参数传递
+    looks_say(point.x * point.x + point.y * point.y, 2);
+}
+
+// 调用时传入结构体实例，编译器会自动展开字段
+distance(a);  // 等同于 distance(a.x, a.y);
+```
+
+编译后，函数的 Scratch 积木块会拥有 `point.x` 和 `point.y` 两个独立参数，调用时传入实例 `a` 的对应字段值。
+
+注意：只有 `var` 字段会被展开为参数，`const`（静态）字段不会作为参数传递。
 
 ### 修改属性
 
@@ -207,6 +255,74 @@ clone {
 }
 // 两个克隆体的代码不会互相影响
 ```
+
+## 结构体
+
+结构体用于定义复合数据类型。每个结构体实例在编译后会展开为多个独立的 Scratch 变量。
+
+### 定义
+
+```scl
+// 带默认值
+struct Point {
+    var x, y = 0;
+}
+
+// 不带默认值（必须在初始化时提供）
+struct Point2 {
+    var x;
+    var y;
+}
+```
+
+- `var` 声明实例字段（属于每个实例）
+- `const` 声明静态字段（属于类型本身，所有实例共享）
+
+```scl
+struct Vector {
+    const origin = 0;  // 静态字段，所有实例共享
+    var x, y = 0;
+}
+```
+
+### 初始化
+
+```scl
+struct Point a = (1, 2);
+struct Point b = (5, );  // y 使用默认值 0
+```
+
+初始化语法为 `struct 类型名 变量名 = (值1, 值2, ...)`，值的数量不能超过字段数量，缺少的值使用默认值。支持尾部逗号。
+
+编译后，`a` 会展开为 `a.x` 和 `a.y` 两个独立的 Scratch 变量。
+
+### 访问与修改
+
+```scl
+looks_sayforsecs(a.x, 2);  // 读取字段
+a.x = 10;                  // 修改字段
+```
+
+### 结构体类型参数
+
+函数参数可以声明为结构体类型。编译器会自动将结构体实例展开为独立的 Scratch 参数：
+
+```scl
+struct Point {
+    var x, y = 0;
+}
+
+struct Point a = (1, 2);
+
+function distance(struct Point point) {
+    // point.x 和 point.y 作为独立的 Scratch 参数
+    looks_say(point.x * point.x + point.y * point.y, 2);
+}
+
+distance(a);  // 等同于 distance(a.x, a.y)
+```
+
+编译后，函数积木块会拥有 `point.x` 和 `point.y` 两个独立参数，调用时传入实例 `a` 的对应字段值。只有 `var` 字段会被展开为参数，`const`（静态）字段不会作为参数传递。
 
 ## 列表 / 数组
 

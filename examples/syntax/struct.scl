@@ -1,0 +1,26 @@
+// Struct example
+struct Point {
+    var x, y = 0;
+}
+
+// Create a point
+struct Point a = (1, 2);
+
+// Access fields
+looks_sayforsecs(a.x, 2);
+looks_sayforsecs(a.y, 2);
+
+// Modify fields
+a.x = 5;
+a.y = 10;
+
+looks_sayforsecs(a.x, 2);
+looks_sayforsecs(a.y, 2);
+
+// Function with struct parameter
+function distance(struct Point point) {
+    looks_sayforsecs(point.x * point.x + point.y * point.y, 2);
+}
+
+// Call function with struct
+distance(a);

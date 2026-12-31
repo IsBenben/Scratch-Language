@@ -45,7 +45,7 @@ TOKEN_REGEX: dict[TokenType, re.Pattern | str] = {
     TokenType.STRING: r'".*?"',
     TokenType.COMPARE: r'==|!=|<=|>=|<|>',
     TokenType.ASSIGNMENT: r'=|\+=|-=|\*=|/=|%=',
-    TokenType.OPERATOR: r'->|\*{2}|[+\-*/%]|\.{2}|!|\|\||&&',
+    TokenType.OPERATOR: r'->|\*{2}|[+\-*/%]|\.{2}|\.(?!\.)|!|\|\||&&',
 }
 # Change the string to regex pattern
 TOKEN_REGEX = {
@@ -85,7 +85,7 @@ def tokenize(code: str) -> list[Token]:
     lineno = 1
     while code:
         if code[0] in ONE_CHAR_TOKENS:
-            tokens.append(Token(ONE_CHAR_TOKENS[code[0]], code[0], old_lineno))
+            tokens.append(Token(ONE_CHAR_TOKENS[code[0]], code[0], lineno))
             code = code[1:]
             continue
         for token_type, pattern in TOKEN_REGEX.items():
@@ -107,7 +107,7 @@ def tokenize(code: str) -> list[Token]:
                     token_type = TokenType.COMPARE
                 elif value in ['const', 'var', 'if', 'else', 'while', 'until',
                                'true', 'false', 'function', 'clone', 'array',
-                               'delete', 'for', 'attribute']:
+                               'delete', 'for', 'attribute', 'struct', 'return']:
                     token_type = TokenType.KEYWORD
             tokens.append(Token(token_type, value, old_lineno))
             break

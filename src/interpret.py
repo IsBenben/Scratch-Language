@@ -7,7 +7,7 @@ License under the Apache License, version 2.0
 
 from dataclasses import dataclass
 from error import Error, raise_error
-from nodes import NodeVisitor, FunctionDeclaration
+from nodes import NodeVisitor, FunctionDeclaration, StructDefinition, Identifier
 from records import Record
 from typing import Optional, Literal
 from utils import generate_id
@@ -63,6 +63,7 @@ BLOCK_TYPES: dict[str, BlockType] = {
                                         Input(name='SUBSTACK', type='block', required=False))),
     'control_repeat_until': BlockType(inputs=(Input(name='CONDITION', type='boolean'),
                                               Input(name='SUBSTACK', type='block', required=False))),
+    'control_stop': BlockType(fields=('STOP_OPTION',)),
     'control_wait': BlockType(inputs=('DURATION',)),
     'data_addtolist': BlockType(inputs=('ITEM',), fields=('LIST',)),
     'data_changevariableby': BlockType(inputs=('VALUE',), fields=('VARIABLE',)),
@@ -118,21 +119,56 @@ BLOCK_TYPES: dict[str, BlockType] = {
     'pen_setPenSizeTo': BlockType(inputs=('SIZE',), extensions=('pen',)),
     'pen_stamp': BlockType(extensions=('pen',)),
     'sensing_answer': BlockType(),
+    'sensing_dayssince2000': BlockType(),
+    'sensing_resettimer': BlockType(),
+    'sensing_timer': BlockType(),
     'sensing_askandwait': BlockType(inputs=('QUESTION',)),
     'sensing_loudness': BlockType(),
+    'music_playNoteForBeats': BlockType(inputs=('NOTE', 'BEATS')),
+    'sound_setvolumeto': BlockType(inputs=('VOLUME',)),
+    'sound_changevolumeby': BlockType(inputs=('VOLUME',)),
+    'sound_volume': BlockType(),
+    'music_playDrumForBeats': BlockType(inputs=('DRUM', 'BEATS',)),
+    'music_setTempo': BlockType(inputs=('TEMPO',)),
+    'music_changeTempo': BlockType(inputs=('TEMPO',)),
+    'music_getTempo': BlockType(inputs=()),
+    'music_setInstrument': BlockType(inputs=('INSTRUMENT',)),
 }
+
+TOP_LEVEL_GAP = 300
 
 class Interpreter(NodeVisitor):
     def __init__(self) -> None:
         self.record = Record()
         self.project: dict = json.load(open(os.path.join(folder, 'template.json'), encoding='utf-8'))
-        self.blocks: dict[str, dict] = self.project['targets'][1]['blocks']
+        self.blocks: dict[str, dict] = self.project['targets'][2]['blocks']
         self.variables: dict[str, list[str]] = self.project['targets'][0]['variables']
         self.lists: dict[str, list[str | list]] = self.project['targets'][0]['lists']
         self.extensions: list[SCRATCH_EXTENSION] = self.project['extensions']
         self.parent_function: Optional[FunctionDeclaration] = None
+        self.current_function_return_var: Optional[str] = None  # return variable id for current function
+        self.pending_blocks: list[str] = []  # blocks to link into chain before next statement
+        self.struct_defs: dict[str, StructDefinition] = {}
         self.clone_variable = generate_id(('variable', 'clone', None))
         self.project['targets'][1]['variables'][self.clone_variable] = [self.clone_variable, '[NOT ASSIGNED]']
+        self.block_x = 0
+    
+    def _expand_struct_params(self, node: FunctionDeclaration) -> list[str]:
+        """Expand struct-typed params into individual field params.
+        e.g. struct Vector vec -> vec.x, vec.y (only var fields, not const)
+        """
+        expanded: list[str] = []
+        for arg_name in node.args:
+            if arg_name in node.param_types:
+                struct_name = node.param_types[arg_name]
+                if struct_name not in self.struct_defs:
+                    raise_error(Error('Interpret', f'Struct "{struct_name}" not declared'))
+                struct_def = self.struct_defs[struct_name]
+                for field in struct_def.instance_fields:
+                    expanded.append(f'{arg_name}.{field.name}')
+            else:
+                expanded.append(arg_name)
+        return expanded
     
     def visit_Block(self, node) -> BlockList | None:
         if not node.body:
@@ -147,13 +183,26 @@ class Interpreter(NodeVisitor):
         if self.parent_function is not None:
             function_node = self.parent_function
             function_id = generate_id((f'{PRO}name', self.record.resolve_function(function_node.name), function_node.name))
-            arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in function_node.args]
-            for arg_name, arg_id in zip(function_node.args, arg_ids):
+            # Expand struct params into individual field args
+            expanded_args = self._expand_struct_params(function_node)
+            arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in expanded_args]
+            for arg_name, arg_id in zip(expanded_args, arg_ids):
                 self.record.declare_variable('argument', arg_name, arg_id)
             self.parent_function = None
 
         for statement in node.body:
+            self.pending_blocks = []
             block = self.visit(statement)
+            # Link any pending blocks (e.g., procedures_call for return-type functions)
+            for pending_id in self.pending_blocks:
+                if start_id is None:
+                    start_id = pending_id
+                if event is not None:
+                    self.blocks[pending_id]['parent'] = end_id
+                    event['next'] = pending_id
+                end_id = pending_id
+                event = self.blocks[end_id]
+            self.pending_blocks = []
             if isinstance(block, BlockList) and not isinstance(block, NoBlock):
                 # Simple understand: doubly linked lists
                 statement_start, statement_end = block.get_start_end()
@@ -232,9 +281,19 @@ class Interpreter(NodeVisitor):
             'fields': {},
             'shadow': False,
             'topLevel': True,
+            'x': self.block_x,
+            'y': 0,
         }
+        self.block_x += TOP_LEVEL_GAP
         for statement in node.body:
+            self.pending_blocks = []
             block = self.visit(statement)
+            for pending_id in self.pending_blocks:
+                self.blocks[pending_id]['parent'] = event_id
+                event['next'] = pending_id
+                event_id = pending_id
+                event = self.blocks[event_id]
+            self.pending_blocks = []
             if isinstance(block, BlockList) and not isinstance(block, NoBlock):
                 # Simple understand: doubly linked lists
                 statement_start, statement_end = block.get_start_end()
@@ -249,35 +308,59 @@ class Interpreter(NodeVisitor):
     def visit_Number(self, node) -> Number:
         return Number(node.value)
 
-    def visit_FunctionCall(self, node) -> Block:
+    def visit_FunctionCall(self, node) -> Block | Variable:
         if not node.always_builtin \
                and self.record.has_function(node.name):
             return self._visit_custom_FunctionCall(node)
         return self._visit_builtin_FunctionCall(node)
 
-    def _visit_custom_FunctionCall(self, node) -> Block:
+    def _visit_custom_FunctionCall(self, node) -> Block | Variable:
         # Custom functions
         call_id = generate_id(('call', node))
         function_node = self.record.resolve_function(node.name).functions[node.name]
         function_id = generate_id((f'{PRO}name', self.record.resolve_function(function_node.name), function_node.name))
-        arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in function_node.args]
+        # Expand struct params to get the actual Scratch arg names
+        expanded_args = self._expand_struct_params(function_node)
+        arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in expanded_args]
 
         # mutation
         mutation = {
             'tagName': 'mutation',
             'children': [],
-            'proccode': f'{function_id}{" %s" * len(function_node.args)}',
+            'proccode': f'{function_id}{" %s" * len(expanded_args)}',
             'argumentids': json_with_settings(json.dumps, arg_ids),
             'warp': 'false'
         }
 
-        if len(node.args) < len(function_node.args):
+        # Expand call args: struct instance args get expanded to individual field args
+        expanded_call_args: list = []
+        for i, arg in enumerate(node.args):
+            if i < len(function_node.args):
+                param_name = function_node.args[i]
+                if param_name in function_node.param_types:
+                    # This param is a struct type, expand the arg to individual fields
+                    struct_name = function_node.param_types[param_name]
+                    if struct_name not in self.struct_defs:
+                        raise_error(Error('Interpret', f'Struct "{struct_name}" not declared'))
+                    struct_def = self.struct_defs[struct_name]
+                    if isinstance(arg, Identifier) and not isinstance(arg, ListIdentifier):
+                        instance_name = arg.name
+                        for field in struct_def.instance_fields:
+                            expanded_call_args.append(Identifier(f'{instance_name}.{field.name}'))
+                    else:
+                        raise_error(Error('Interpret', f'Expected a struct instance for parameter "{param_name}"'))
+                else:
+                    expanded_call_args.append(arg)
+            else:
+                expanded_call_args.append(arg)
+
+        if len(expanded_call_args) < len(expanded_args):
             raise_error(Error('Interpret', f'Too few arguments in function {function_node.name}'))
 
         inputs = {}
-        for i in range(len(node.args)):
-            arg = self.visit(node.args[i])
-            if i < len(function_node.args):
+        for i in range(len(expanded_call_args)):
+            arg = self.visit(expanded_call_args[i])
+            if i < len(expanded_args):
                 # See _visit_builtin_FunctionCall function
                 if isinstance(arg, Block):
                     self.blocks[arg.get_start_end()[0]]['parent'] = call_id
@@ -296,6 +379,14 @@ class Interpreter(NodeVisitor):
             "topLevel": False,
             "mutation": mutation
         }
+
+        # If the function has a return type, emit the call as a pending block
+        # and return the variable reference for the caller
+        if function_node.return_type is not None:
+            self.pending_blocks.append(call_id)
+            return_var_name = f'return_{function_node.name}'
+            return Variable(return_var_name, None)
+
         return Block(call_id)
 
     def _visit_builtin_FunctionCall(self, node) -> Block:
@@ -362,22 +453,31 @@ class Interpreter(NodeVisitor):
         return Block(call_id)
     
     def visit_FunctionDeclaration(self, node) -> None:
+        # Expand struct params into individual field args
+        expanded_args = self._expand_struct_params(node)
+
+        # Create return variable if function has a return type
+        return_var_id: str | None = None
+        if node.return_type is not None:
+            return_var_id = generate_id(('variable', f'return_{node.name}', None))
+            self.variables[return_var_id] = [return_var_id, '[NOT ASSIGNED]']
+
         # ids
         definition_id = generate_id((f'{PRO}definition', node))
         prototype_id = generate_id((f'{PRO}prototype', node))
         self.record.declare_function(node)
         function_id = generate_id((f'{PRO}name', self.record, node.name))
-        arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in node.args]
+        arg_ids = [generate_id((f'{PRO}argument', function_id, arg_name)) for arg_name in expanded_args]
         attributes = node.attributes
 
         # mutation
         mutation = {
             'tagName': 'mutation',
             'children': [],
-            'proccode': f'{function_id}{" %s" * len(node.args)}',
+            'proccode': f'{function_id}{" %s" * len(expanded_args)}',
             'argumentids': json_with_settings(json.dumps, arg_ids),
             'argumentnames':  json_with_settings(json.dumps, arg_ids),
-            'argumentdefaults': json_with_settings(json.dumps, ['' * len(node.args)]),
+            'argumentdefaults': json_with_settings(json.dumps, ['' * len(expanded_args)]),
             'warp': json_with_settings(json.dumps, 'norefresh' in attributes),
         }
 
@@ -397,6 +497,7 @@ class Interpreter(NodeVisitor):
 
         # go to inner
         self.parent_function = node
+        self.current_function_return_var = return_var_id
         inner_id = self.visit(node.body).get_start_end()[0]
         if inner_id is not None:
             self.blocks[inner_id]['parent'] = definition_id
@@ -410,7 +511,10 @@ class Interpreter(NodeVisitor):
             'fields': {},
             'shadow': False,
             'topLevel': True,
+            'x': self.block_x,
+            'y': 0,
         }
+        self.block_x += TOP_LEVEL_GAP
         self.blocks[prototype_id] = {
             'opcode': 'procedures_prototype',
             "next": None,
@@ -435,7 +539,10 @@ class Interpreter(NodeVisitor):
             'fields': {},
             'shadow': False,
             'topLevel': True,
+            'x': self.block_x,
+            'y': 0,
         }
+        self.block_x += TOP_LEVEL_GAP
         block = self.visit(node._clone_comparison)
         # Simple understand: doubly linked lists
         statement_start = block.get_start_end()[0]
@@ -445,3 +552,138 @@ class Interpreter(NodeVisitor):
 
     def visit_ListIdentifier(self, node) -> ListIdentifier:
         return ListIdentifier(node.name, self.record.resolve_variable(node.name))
+
+    def visit_StructDefinition(self, node) -> None:
+        """Store struct definition for later use in function params"""
+        self.struct_defs[node.name] = node
+
+    def visit_MemberAccess(self, node) -> Variable | Block | String | Number:
+        """Visit member access like a.x"""
+        # Get the field variable name: object_name.member_name
+        field_var_name = f'{node.object_name}.{node.member_name}'
+        
+        # Check if this is a static field access (e.g., Point.origin)
+        # Static fields are stored directly in the record
+        static_field_record = self.record.resolve_variable(field_var_name) if self.record.has_variable(field_var_name) else None
+        
+        if static_field_record is not None:
+            variable = static_field_record.variables.get(field_var_name)
+            if variable is not None and variable.type == 'variable':
+                return Variable(field_var_name, static_field_record)
+        
+        # Otherwise, treat it as a regular variable access
+        if self.record.has_variable(field_var_name):
+            variable_record = self.record.resolve_variable(field_var_name)
+            variable = variable_record.variables[field_var_name]
+            if variable.type == 'variable':
+                return Variable(field_var_name, variable_record)
+            else:  # argument
+                call_id = generate_id(('call', node))
+                self.blocks[call_id] = {
+                    "opcode": "argument_reporter_string_number",
+                    "next": None,
+                    "parent": None,
+                    "inputs": {},
+                    "fields": { "VALUE": [variable.more, None] },
+                    "shadow": False,
+                    "topLevel": False
+                }
+        return Block(call_id)
+
+    def visit_Return(self, node) -> BlockList:
+        """Visit return statement: set return variable and stop script"""
+        blocks: list = []
+
+        # If there's a return value, set the return variable
+        if node.value is not None:
+            if self.current_function_return_var is None:
+                raise_error(Error('Interpret', 'Cannot return a value from a void function'))
+            value = self.visit(node.value)
+            set_id = generate_id(('call', node))
+            if isinstance(value, Block):
+                self.blocks[value.get_start_end()[0]]['parent'] = set_id
+            self.blocks[set_id] = {
+                'opcode': 'data_setvariableto',
+                'next': None,
+                'parent': None,
+                'inputs': {'VALUE': value.get_as_normal()},
+                'fields': {'VARIABLE': [self.current_function_return_var, self.current_function_return_var]},
+                'shadow': False,
+                'topLevel': False,
+            }
+            blocks.append(set_id)
+
+        # Create control_stop block to stop this script
+        stop_id = generate_id(('call', node, 'stop'))
+        self.blocks[stop_id] = {
+            'opcode': 'control_stop',
+            'next': None,
+            'parent': None,
+            'inputs': {},
+            'fields': {'STOP_OPTION': ['this script', None]},
+            'shadow': False,
+            'topLevel': False,
+        }
+        blocks.append(stop_id)
+
+        # Link blocks together
+        for i in range(len(blocks) - 1):
+            self.blocks[blocks[i]]['next'] = blocks[i + 1]
+            self.blocks[blocks[i + 1]]['parent'] = blocks[i]
+
+        if not blocks:
+            return NoBlock(None)
+        return BlockList((blocks[0], blocks[-1]))
+
+    def visit_MemberAssignment(self, node) -> Block:
+        """Visit member assignment like a.x = 2"""
+        # Get the field variable name: object_name.member_name
+        field_var_name = f'{node.object_name}.{node.member_name}'
+        
+        # Visit the value expression
+        value = self.visit(node.value)
+        
+        # Check if the field variable exists
+        if not self.record.has_variable(field_var_name):
+            raise_error(Error('Interpret', f'Field "{node.member_name}" not declared in struct'))
+        
+        variable_record = self.record.resolve_variable(field_var_name)
+        variable = Variable(field_var_name, variable_record)
+        
+        # Create the set variable block
+        call_id = generate_id(('call', node))
+        
+        # Handle different value types
+        if isinstance(value, Block):
+            self.blocks[value.get_start_end()[0]]['parent'] = call_id
+            value_arg = value.get_as_normal()
+        elif isinstance(value, (String, Number)):
+            value_arg = value.get_as_normal()
+        elif isinstance(value, Variable):
+            value_arg = value.get_as_normal()
+        else:
+            raise_error(Error('Interpret', 'Invalid value type for member assignment'))
+        
+        self.blocks[call_id] = {
+            'opcode': 'data_setvariableto',
+            'next': None,
+            'parent': None,
+            'inputs': {
+                'VALUE': value_arg
+            },
+            'fields': {
+                'VARIABLE': variable.get_as_field()
+            },
+            'shadow': False,
+            'topLevel': False
+        }
+        
+        # Check for const field
+        variable_info = variable_record.variables.get(field_var_name)
+        if variable_info is not None and variable_info.type == 'variable' and variable_info.more:
+            # more is True for const fields
+            variable_info.change_counts += 1
+            if variable_info.change_counts >= 2:
+                raise_error(Error('Interpret', 'Cannot modify a const field'))
+        
+        return Block(call_id)

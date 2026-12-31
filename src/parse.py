@@ -10,6 +10,7 @@ from tokens import TokenType, tokenize, Token
 from nodes import *
 from poly import *
 from error import Error, raise_error
+from records import StructInstanceInfo
 from typing import Optional, NoReturn, Any, Callable, TypeVar, Protocol, Generator, Literal
 from contextlib import contextmanager
 from utils import *
@@ -56,6 +57,8 @@ class Record:
         self.block = block
         self.variables: dict[str, VariableDeclaration] = {}
         self.functions: dict[str, FunctionDeclaration] = {}
+        self.structs: dict[str, StructDefinition] = {}
+        self.struct_instances: dict[str, StructInstanceInfo] = {}
         self.namespaces: dict[str, Record] = {}
         self.parent: Record | None = parent
     
@@ -68,6 +71,9 @@ class Record:
         result = FunctionDeclaration(name, *args, **kwargs)
         self.functions[name] = result
         return result
+
+    def struct_declaration(self, name: str, struct_def: StructDefinition):
+        self.structs[name] = struct_def
     
     # TODO: implement namespaces
     def namespace_append(self, name: str, record: Record):
@@ -75,15 +81,25 @@ class Record:
             raise_error(Error('Parse', f'Namespace "{name}" already exists'))
         self.namespaces[name] = record
 
-    def resolve(self, name: str) -> VariableDeclaration | FunctionDeclaration | Macro | None:
+    def resolve(self, name: str) -> VariableDeclaration | FunctionDeclaration | Macro | StructDefinition | None:
         # Check error in interpret, not in parse,
         # unless it's a macro or a namespace (it's only exists in parse)
         if name in self.variables:
             return self.variables[name]
         if name in self.functions:
             return self.functions[name]
+        if name in self.structs:
+            return self.structs[name]
         if self.parent is not None:
             return self.parent.resolve(name)
+        return None
+
+    def resolve_struct(self, name: str) -> StructDefinition | None:
+        """Resolve a struct type definition"""
+        if name in self.structs:
+            return self.structs[name]
+        if self.parent is not None:
+            return self.parent.resolve_struct(name)
         return None
 
 class SupportBody(Protocol):
@@ -159,6 +175,9 @@ class Parser:
             result = None
         elif tokens[0].type == TokenType.BLOCK_START:
             result = self.parse_block(tokens)
+        elif len(tokens) >= 4 and tokens[0].type == TokenType.IDENTIFIER and tokens[1].type == TokenType.OPERATOR and tokens[1].value == '.' and tokens[3].type == TokenType.ASSIGNMENT:
+            # Member assignment: a.x = value
+            result = self.parse_member_assignment(tokens)
         elif len(tokens) >= 2 and tokens[1].type == TokenType.ASSIGNMENT:
             result = self.parse_assignment(tokens)
         
@@ -167,6 +186,14 @@ class Parser:
             keyword = tokens[0].value
             if keyword in ['var', 'const', 'array']:
                 result = self.parse_assignment(tokens)
+            if keyword == 'struct':
+                # Distinguish between struct definition and struct variable declaration
+                # struct Point { ... }  -> definition (BLOCK_START after name)
+                # struct Point a = ...  -> variable declaration (IDENTIFIER after name)
+                if len(tokens) >= 3 and tokens[2].type == TokenType.BLOCK_START:
+                    result = self.parse_struct_definition(tokens)
+                else:
+                    result = self.parse_assignment(tokens)
             if keyword == 'if':
                 result = self.parse_if_statement(tokens)
             if keyword in ['while', 'until']:
@@ -179,6 +206,8 @@ class Parser:
                 result = self.parse_delete(tokens)
             if keyword == 'for':
                 result = self.parse_for_statement(tokens)
+            if keyword == 'return':
+                result = self.parse_return_statement(tokens)
         
         # Others: an expression
         else:
@@ -392,64 +421,6 @@ class Parser:
             left = FunctionCall('data_replaceitemoflist', list([*item_of_list, expression]))
         return left
 
-    def parse_factor(self, tokens: list[Token]) -> Expression:
-        assert self.record is not None
-
-        multiplier = 1
-        has_sign = False
-        while tokens[0].type == TokenType.OPERATOR and tokens[0].value in ['+', '-']:
-            has_sign = True
-            if self.eat(tokens).value == '-':
-                multiplier *= -1
-        factor: Expression | None = None
-
-        if tokens[0].type == TokenType.INTEGER:
-            value = self.eat(tokens).value  # eat TokenType.INTEGER
-            base = 10
-            if value.startswith('0') and value != '0':
-                # 0o, 0b, 0x
-                letter_to_base = {
-                    'b': 2,
-                    'o': 8,
-                    'x': 16
-                }
-                base = letter_to_base[value[1]]
-                value = value[2:]
-            # Multiply on compiling
-            factor = Number(int(value, base) * multiplier)
-            multiplier = 1
-            has_sign = False
-        elif tokens[0].type == TokenType.FLOAT:
-            value = self.eat(tokens).value  # eat TokenType.FLOAT
-            if value.endswith('.'):
-                value += '0'
-            if value.startswith('.'):
-                value = '0' + value
-            factor = Number(float(value) * multiplier)
-            multiplier = 1
-            has_sign = False
-        elif tokens[0].type == TokenType.LEFT_PAREN:
-            self.eat(tokens)  # eat TokenType.LEFT_PAREN
-            expression = self.parse_join_expression(tokens)
-            self.eat(tokens, TokenType.RIGHT_PAREN)
-            factor = expression
-        elif tokens[0].type == TokenType.SUBSCRIPT_LEFT:
-            return self.parse_array(tokens)
-        elif tokens[0].type == TokenType.STRING:
-            factor = String(self.eat(tokens).value)  # eat TokenType.STRING
-        elif len(tokens) >= 2 and tokens[0].type == TokenType.IDENTIFIER and tokens[1].type == TokenType.LEFT_PAREN:
-            factor = self.parse_function_call(tokens)
-        elif tokens[0].type == TokenType.IDENTIFIER:
-            factor = self.parse_identifier(tokens)
-        elif tokens[0].type == TokenType.KEYWORD and tokens[0].value == 'if':
-            factor = self.parse_if_expression_join(tokens)
-        else:  # No any factor found
-            raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected a factor'))
-        
-        if not has_sign:
-            return factor
-        return FunctionCall('operator_' + sign_to_english['*'], [factor, Number(multiplier)])
-
     def parse_function_call(self, tokens: list[Token]) -> FunctionCall:
         name = self.parse_identifier(tokens).name
         params = []
@@ -544,14 +515,41 @@ class Parser:
         
         is_declare = False
         is_array = False
+        struct_type: StructDefinition | None = None
+        
         if tokens[0].type == TokenType.KEYWORD:
             if tokens[0].value in ['const', 'var', 'array']:
                 is_declare = True
                 is_const = tokens[0].value == 'const'
                 is_array = tokens[0].value == 'array'
                 self.eat(tokens)  # eat TokenType.KEYWORD
+            elif tokens[0].value == 'struct':
+                # struct Point a = (1, 2);
+                is_declare = True
+                is_const = False
+                is_array = False
+                self.eat(tokens)  # eat 'struct' keyword
+                # Next token is the struct type name
+                struct_name_token = tokens[0]
+                if struct_name_token.type != TokenType.IDENTIFIER:
+                    raise_error(Error('Parse', f'Unexpected token "{struct_name_token.desc}", expected struct type name'))
+                potential_struct = self.record.resolve_struct(struct_name_token.value)
+                if potential_struct is None:
+                    raise_error(Error('Parse', f'Struct "{struct_name_token.value}" not declared'))
+                struct_type = potential_struct
+                self.eat(tokens)  # eat struct type name
             else:
-                raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected "var", "const", "array" or an identifier'))
+                raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected "var", "const", "array", "struct" or an identifier'))
+        elif tokens[0].type == TokenType.IDENTIFIER:
+            # Check if this is a struct type declaration
+            potential_struct = self.record.resolve_struct(tokens[0].value)
+            if potential_struct is not None:
+                struct_type = potential_struct
+                is_declare = True
+                is_const = False
+                is_array = False
+                self.eat(tokens)  # eat struct type name
+        
         identifier = self.parse_identifier(tokens, is_array)
         if tokens[0].type != TokenType.ASSIGNMENT:  # No assignment
             if not is_declare:
@@ -565,10 +563,73 @@ class Parser:
         if is_declare and tokens[0].value != '=':
             raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected "=" after variable declaration'))
         assignment_node = self.eat(tokens)  # eat TokenType.ASSIGNMENT
-        expression = self.parse_join_expression(tokens)
+        
+        # For struct type declarations, parse init args directly: struct Point a = (1, 2)
+        if struct_type is not None:
+            init_args: list[Expression] = []
+            if tokens[0].type == TokenType.LEFT_PAREN:
+                self.eat(tokens)  # eat '('
+                if tokens[0].type != TokenType.RIGHT_PAREN:
+                    init_args.append(self.parse_join_expression(tokens))
+                    while tokens[0].type == TokenType.COMMA:
+                        self.eat(tokens)  # eat ','
+                        if tokens[0].type == TokenType.RIGHT_PAREN:
+                            break  # trailing comma
+                        init_args.append(self.parse_join_expression(tokens))
+                self.eat(tokens, TokenType.RIGHT_PAREN)  # eat ')'
+            else:
+                raise_error(Error('Parse', f'Expected "(" for struct initialization'))
+            expression = StructLiteral(struct_type.name, init_args)
+        else:
+            expression = self.parse_join_expression(tokens)
         self.eat(tokens, TokenType.STATEMENT_END)
 
-        assignment: Block | FunctionCall
+        assignment: Block | FunctionCall | list[Statement]
+        
+        # Handle struct type declaration
+        if struct_type is not None:
+            if not isinstance(expression, StructLiteral) or expression.struct_name != struct_type.name:
+                raise_error(Error('Parse', f'Expected struct literal of type "{struct_type.name}"'))
+            
+            # Create variables for each instance field
+            instance_fields = struct_type.instance_fields
+            if len(expression.args) > len(instance_fields):
+                raise_error(Error('Parse', f'Too many arguments for struct "{struct_type.name}"'))
+            
+            result: list[Statement] = []
+            
+            # Store struct instance info in record
+            from records import StructInstanceInfo
+            field_names: dict[str, str] = {}
+            
+            for i, field in enumerate(instance_fields):
+                field_var_name = f'{identifier.name}.{field.name}'
+                field_var = Identifier(field_var_name)
+                
+                # Declare each field as a separate variable
+                result.append(self.record.variable_declaration(field_var_name, field.is_const, False))
+                
+                if i < len(expression.args):
+                    arg = expression.args[i]
+                    field_names[field.name] = field_var_name
+                    result.append(FunctionCall('data_setvariableto', [field_var, arg]))
+                else:
+                    # Use default value
+                    if field.default_value is None:
+                        raise_error(Error('Parse', f'Missing argument for field "{field.name}" in struct "{struct_type.name}"'))
+                    field_names[field.name] = field_var_name
+                    result.append(FunctionCall('data_setvariableto', [field_var, field.default_value]))
+            
+            # Create struct instance info
+            instance_info = StructInstanceInfo(
+                struct_name=struct_type.name,
+                field_names=field_names
+            )
+            self.record.struct_instances[identifier.name] = instance_info
+            
+            return result
+        
+        # Handle regular assignment
         if assignment_node.value == '=':
             if isinstance(expression, ListIdentifier):
                 with self.new_record(Block):
@@ -579,6 +640,8 @@ class Parser:
                             poly_copy_list(from_=expression, to=identifier, index=index)
                         ]
                     )
+            elif isinstance(expression, StructLiteral):
+                raise_error(Error('Parse', f'Cannot assign struct literal to existing variable'))
             else:
                 assignment = FunctionCall('data_setvariableto', [identifier, expression])
         elif assignment_node.value == '+=':
@@ -711,6 +774,18 @@ class Parser:
             # else: pass  # No attributes, return empty set
             return result
 
+        def parse_param() -> tuple[str, str | None]:
+            """Parse a single function parameter, returning (param_name, struct_type_or_None)"""
+            assert self.record is not None
+            struct_type: str | None = None
+            if tokens[0].type == TokenType.KEYWORD and tokens[0].value == 'struct':
+                self.eat(tokens)  # eat 'struct'
+                struct_type = self.parse_identifier(tokens).name
+                if self.record.resolve_struct(struct_type) is None:
+                    raise_error(Error('Parse', f'Struct "{struct_type}" not declared'))
+            param_name = self.parse_identifier(tokens).name
+            return param_name, struct_type
+
         self.eat(tokens)  # eat TokenType.KEYWORD
         attributes |= parse_attributes()
         with self.new_record(Block) as block:
@@ -718,18 +793,37 @@ class Parser:
             name = self.parse_identifier(tokens).name
             attributes |= parse_attributes()
             self.eat(tokens, TokenType.LEFT_PAREN)
-            params = []
+            params: list[str] = []
+            param_types: dict[str, str] = {}
             if tokens[0].type != TokenType.RIGHT_PAREN:
-                params.append(self.parse_identifier(tokens).name)
-                self.record.variable_declaration(params[-1], False, False)
+                param_name, struct_type = parse_param()
+                params.append(param_name)
+                self.record.variable_declaration(param_name, False, False)
+                if struct_type is not None:
+                    param_types[param_name] = struct_type
                 while tokens[0].type == TokenType.COMMA:
                     self.eat(tokens)  # eat TokenType.COMMA
-                    params.append(self.parse_identifier(tokens).name)
-                    self.record.variable_declaration(params[-1], False, False)
+                    param_name, struct_type = parse_param()
+                    params.append(param_name)
+                    self.record.variable_declaration(param_name, False, False)
+                    if struct_type is not None:
+                        param_types[param_name] = struct_type
             self.eat(tokens, TokenType.RIGHT_PAREN)
             attributes |= parse_attributes()
+            # Parse return type after closing paren
+            return_type: str | None = None
+            if tokens[0].type == TokenType.KEYWORD:
+                if tokens[0].value == 'var':
+                    self.eat(tokens)  # eat 'var'
+                    return_type = 'var'
+                elif tokens[0].value == 'const':
+                    self.eat(tokens)  # eat 'const'
+                    return_type = None  # no return
+                elif tokens[0].value == 'struct':
+                    self.eat(tokens)  # eat 'struct'
+                    return_type = self.parse_identifier(tokens).name
             sub_stack = Block(self.parse_statement(tokens))
-        return FunctionDeclaration(name, params, sub_stack, list(attributes))
+        return FunctionDeclaration(name, params, sub_stack, list(attributes), param_types, return_type)
 
     def parse_clone_statement(self, tokens: list[Token]) -> Clone:
         self.eat(tokens)  # eat TokenType.KEYWORD
@@ -766,3 +860,194 @@ class Parser:
                    self.record.variable_declaration(index.name, False, False),
                    *poly_foreach(var=var, index=index, sequence=sequence, body=body),
                ])
+
+    def parse_return_statement(self, tokens: list[Token]) -> Return:
+        self.eat(tokens)  # eat 'return' keyword
+        # Check if there's a return value
+        if tokens[0].type == TokenType.STATEMENT_END:
+            self.eat(tokens)  # eat statement end
+            return Return(None)
+        value = self.parse_join_expression(tokens)
+        self.eat(tokens, TokenType.STATEMENT_END)
+        return Return(value)
+
+    def parse_struct_definition(self, tokens: list[Token]) -> StructDefinition:
+        """Parse struct definition like: struct Point { var x,y=0; }"""
+        assert self.record is not None
+        
+        self.eat(tokens)  # eat 'struct' keyword
+        struct_name = self.parse_identifier(tokens).name
+        self.eat(tokens, TokenType.BLOCK_START)
+        
+        fields: list[StructField] = []
+        while tokens[0].type != TokenType.BLOCK_END:
+            # Skip statement ends (newlines, semicolons)
+            while tokens[0].type == TokenType.STATEMENT_END:
+                self.eat(tokens)
+            if tokens[0].type == TokenType.BLOCK_END:
+                break
+            # Parse field declaration: var x,y=0; or const origin=0;
+            if tokens[0].type == TokenType.KEYWORD:
+                field_token = self.eat(tokens)  # eat 'var' or 'const'
+                is_const = field_token.value == 'const'
+                
+                # Parse field names (can have multiple: var x,y=0)
+                field_names: list[str] = []
+                default_values: dict[str, Expression | None] = {}
+                
+                field_name = self.parse_identifier(tokens).name
+                field_names.append(field_name)
+                
+                # Check if there's a default value or more fields
+                while tokens[0].type == TokenType.COMMA:
+                    self.eat(tokens)  # eat ','
+                    field_name = self.parse_identifier(tokens).name
+                    field_names.append(field_name)
+                
+                # Check for default value
+                if tokens[0].type == TokenType.ASSIGNMENT:
+                    self.eat(tokens)  # eat '='
+                    default_value = self.parse_join_expression(tokens)
+                    # Store default value for all fields in this declaration
+                    for fn in field_names:
+                        default_values[fn] = default_value
+                else:
+                    # No default value for any field
+                    for fn in field_names:
+                        default_values[fn] = None
+                
+                # Create StructField for each field name
+                for fn in field_names:
+                    fields.append(StructField(fn, is_const, default_values[fn]))
+                
+                # Eat statement end
+                while tokens[0].type == TokenType.STATEMENT_END:
+                    self.eat(tokens)
+            else:
+                raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected "var" or "const"'))
+        
+        self.eat(tokens, TokenType.BLOCK_END)  # eat '}'
+        
+        struct_def = StructDefinition(struct_name, fields)
+        self.record.struct_declaration(struct_name, struct_def)
+        return struct_def
+
+    def parse_struct_literal(self, tokens: list[Token]) -> StructLiteral:
+        """Parse struct literal like: Point(1, 2)"""
+        assert self.record is not None
+        
+        struct_name = self.parse_identifier(tokens).name
+        
+        # Verify struct exists
+        if not self.record.resolve_struct(struct_name):
+            raise_error(Error('Parse', f'Struct "{struct_name}" not declared'))
+        
+        self.eat(tokens, TokenType.LEFT_PAREN)
+        args: list[Expression] = []
+        if tokens[0].type != TokenType.RIGHT_PAREN:
+            args.append(self.parse_join_expression(tokens))
+            while tokens[0].type == TokenType.COMMA:
+                self.eat(tokens)  # eat ','
+                # Check for trailing comma
+                if tokens[0].type == TokenType.RIGHT_PAREN:
+                    break
+                args.append(self.parse_join_expression(tokens))
+        self.eat(tokens, TokenType.RIGHT_PAREN)
+        
+        return StructLiteral(struct_name, args)
+
+    def parse_member_assignment(self, tokens: list[Token]) -> FunctionCall:
+        """Parse member assignment like: a.x = 2"""
+        assert self.record is not None
+        
+        object_name = self.parse_identifier(tokens).name
+        self.eat(tokens)  # eat '.'
+        member_name = self.parse_identifier(tokens).name
+        assignment_token = self.eat(tokens)  # eat '='
+        
+        if assignment_token.value != '=':
+            raise_error(Error('Parse', f'Unexpected token "{assignment_token.desc}", expected "="'))
+        
+        expression = self.parse_join_expression(tokens)
+        self.eat(tokens, TokenType.STATEMENT_END)
+        
+        # Generate variable name for the field: object_name.member_name
+        field_var_name = f'{object_name}.{member_name}'
+        field_var = Identifier(field_var_name)
+        
+        return FunctionCall('data_setvariableto', [field_var, expression])
+
+    def parse_member_access(self, tokens: list[Token], object_name: str) -> MemberAccess:
+        """Parse member access like: a.x"""
+        self.eat(tokens)  # eat '.'
+        member_name = self.parse_identifier(tokens).name
+        return MemberAccess(object_name, member_name)
+
+    def parse_factor(self, tokens: list[Token]) -> Expression:
+        assert self.record is not None
+
+        multiplier = 1
+        has_sign = False
+        while tokens[0].type == TokenType.OPERATOR and tokens[0].value in ['+', '-']:
+            has_sign = True
+            if self.eat(tokens).value == '-':
+                multiplier *= -1
+        factor: Expression | None = None
+
+        if tokens[0].type == TokenType.INTEGER:
+            value = self.eat(tokens).value  # eat TokenType.INTEGER
+            base = 10
+            if value.startswith('0') and value != '0':
+                # 0o, 0b, 0x
+                letter_to_base = {
+                    'b': 2,
+                    'o': 8,
+                    'x': 16
+                }
+                base = letter_to_base[value[1]]
+                value = value[2:]
+            # Multiply on compiling
+            factor = Number(int(value, base) * multiplier)
+            multiplier = 1
+            has_sign = False
+        elif tokens[0].type == TokenType.FLOAT:
+            value = self.eat(tokens).value  # eat TokenType.FLOAT
+            if value.endswith('.'):
+                value += '0'
+            if value.startswith('.'):
+                value = '0' + value
+            factor = Number(float(value) * multiplier)
+            multiplier = 1
+            has_sign = False
+        elif tokens[0].type == TokenType.LEFT_PAREN:
+            self.eat(tokens)  # eat TokenType.LEFT_PAREN
+            expression = self.parse_join_expression(tokens)
+            self.eat(tokens, TokenType.RIGHT_PAREN)
+            factor = expression
+        elif tokens[0].type == TokenType.SUBSCRIPT_LEFT:
+            return self.parse_array(tokens)
+        elif tokens[0].type == TokenType.STRING:
+            factor = String(self.eat(tokens).value)  # eat TokenType.STRING
+        elif len(tokens) >= 2 and tokens[0].type == TokenType.IDENTIFIER and tokens[1].type == TokenType.LEFT_PAREN:
+            # Check if this is a struct literal
+            struct_name = tokens[0].value
+            if self.record.resolve_struct(struct_name):
+                factor = self.parse_struct_literal(tokens)
+            else:
+                factor = self.parse_function_call(tokens)
+        elif tokens[0].type == TokenType.IDENTIFIER:
+            factor = self.parse_identifier(tokens)
+            # Check for member access (e.g., a.x)
+            if tokens[0].type == TokenType.OPERATOR and tokens[0].value == '.':
+                if isinstance(factor, Identifier) and not isinstance(factor, ListIdentifier):
+                    object_name = factor.name
+                    factor = self.parse_member_access(tokens, object_name)
+        elif tokens[0].type == TokenType.KEYWORD and tokens[0].value == 'if':
+            factor = self.parse_if_expression_join(tokens)
+        else:  # No any factor found
+            raise_error(Error('Parse', f'Unexpected token "{tokens[0].desc}", expected a factor'))
+        
+        assert factor is not None
+        if not has_sign:
+            return factor
+        return FunctionCall('operator_' + sign_to_english['*'], [factor, Number(multiplier)])

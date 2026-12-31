@@ -278,6 +278,16 @@ const keywords: Array<Keyword> = [
     documentation: '修改函数属性。',
     example: 'function attribute(norefresh) noRefreshFunction() { /* 做一些事 */ }',
   },
+  {
+    label: 'struct',
+    documentation: '定义一个结构体类型，用于将多个相关变量组合在一起。',
+    example: 'struct Point {\n    var x, y = 0;\n}',
+  },
+  {
+    label: 'return',
+    documentation: '从函数中返回值。需要函数声明返回类型（var）。',
+    example: 'function sum(a, b) var {\n    return a + b;\n}',
+  },
 ];
 function createKeywordDocumentation(keyword: Keyword): MarkupContent {
   const example = keyword.example

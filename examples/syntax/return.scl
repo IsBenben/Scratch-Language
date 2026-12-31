@@ -1,0 +1,27 @@
+// Function with return value
+function sum(a, b) var {
+    return a + b;
+}
+
+const c = sum(1, 2);
+looks_sayforsecs(c, 2);
+
+// Function without return value (default)
+function greet(name) {
+    looks_sayforsecs("Hello, " .. name, 2);
+}
+
+greet("World");
+
+// Function with struct parameter and return value
+struct Point {
+    var x, y = 0;
+}
+
+function distance(struct Point p) var {
+    return p.x * p.x + p.y * p.y;
+}
+
+struct Point a = (3, 4);
+const d = distance(a);
+looks_sayforsecs(d, 2);

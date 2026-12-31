@@ -161,16 +161,22 @@ class VariableDeclaration(Statement):
         return result
 
 class FunctionDeclaration(Statement):
-    def __init__(self, name: str, args: list[str], body: Block, attributes: list[str]):
+    def __init__(self, name: str, args: list[str], body: Block, attributes: list[str], param_types: dict[str, str] | None = None, return_type: str | None = None):
         self.name: str = name
         self.args: list[str] = args
         self.body: Block = body
         self.attributes: list[str] = attributes
+        self.param_types: dict[str, str] = param_types or {}
+        self.return_type: str | None = return_type  # None=const(no return), 'var', or struct name
     
     def dump(self, indent=''):
         result = indent + 'FunctionDeclaration {\n'
         result += indent + INDENT + '[str] ' + self.name + '\n'
         result += self.dump_list(self.args, indent + INDENT)
+        if self.param_types:
+            result += indent + INDENT + '[param_types] ' + str(self.param_types) + '\n'
+        if self.return_type is not None:
+            result += indent + INDENT + '[return_type] ' + self.return_type + '\n'
         result += self.body.dump(indent + INDENT)
         result += self.dump_list(self.attributes, indent + INDENT)
         result += indent + '}\n'
@@ -216,11 +222,103 @@ class ListIdentifier(Identifier):
     def dump(self, indent=''):
         return indent + 'ListIdentifier ' + self.name + '\n'
 
+class StructField:
+    def __init__(self, name: str, is_const: bool = False, default_value: Expression | None = None):
+        self.name: str = name
+        self.is_const: bool = is_const
+        self.default_value: Expression | None = default_value
+    
+    def dump(self, indent=''):
+        result = indent + 'StructField {\n'
+        result += indent + INDENT + '[str] ' + self.name + '\n'
+        result += indent + INDENT + '[bool] ' + str(self.is_const) + '\n'
+        if self.default_value is not None:
+            result += indent + INDENT + '[default] ' + self.default_value.dump(indent + INDENT) + '\n'
+        result += indent + '}\n'
+        return result
+
+class StructDefinition(Statement):
+    def __init__(self, name: str, fields: list[StructField]):
+        self.name: str = name
+        self.fields: list[StructField] = fields
+        # Separate static fields (const) from instance fields (var)
+        self.static_fields: list[StructField] = [f for f in fields if f.is_const]
+        self.instance_fields: list[StructField] = [f for f in fields if not f.is_const]
+    
+    def dump(self, indent=''):
+        result = indent + 'StructDefinition {\n'
+        result += indent + INDENT + '[str] ' + self.name + '\n'
+        result += indent + INDENT + '[fields]\n'
+        for field in self.fields:
+            result += field.dump(indent + INDENT + INDENT)
+        result += indent + '}\n'
+        return result
+
+class StructLiteral(Expression):
+    def __init__(self, struct_name: str, args: list[Expression]):
+        self.struct_name: str = struct_name
+        self.args: list[Expression] = args
+    
+    def dump(self, indent=''):
+        result = indent + 'StructLiteral {\n'
+        result += indent + INDENT + '[str] ' + self.struct_name + '\n'
+        result += indent + INDENT + '[args]\n'
+        for arg in self.args:
+            if isinstance(arg, Node):
+                result += arg.dump(indent + INDENT + INDENT)
+            else:
+                result += indent + INDENT + INDENT + str(arg) + '\n'
+        result += indent + '}\n'
+        return result
+
+class MemberAccess(Expression):
+    def __init__(self, object_name: str, member_name: str):
+        self.object_name: str = object_name
+        self.member_name: str = member_name
+    
+    def dump(self, indent=''):
+        result = indent + 'MemberAccess {\n'
+        result += indent + INDENT + '[str] ' + self.object_name + '.' + self.member_name + '\n'
+        result += indent + '}\n'
+        return result
+
+class MemberAssignment(Statement):
+    def __init__(self, object_name: str, member_name: str, value: Expression):
+        self.object_name: str = object_name
+        self.member_name: str = member_name
+        self.value: Expression = value
+    
+    def dump(self, indent=''):
+        result = indent + 'MemberAssignment {\n'
+        result += indent + INDENT + '[str] ' + self.object_name + '.' + self.member_name + '\n'
+        result += indent + INDENT + '[value]\n'
+        if isinstance(self.value, Node):
+            result += self.value.dump(indent + INDENT + INDENT)
+        else:
+            result += indent + INDENT + INDENT + str(self.value) + '\n'
+        result += indent + '}\n'
+        return result
+
 class Macro(Statement):
     def __init__(self, name: str, args: list[str], body: STATEMENT_TYPE):
         self.name: str = name
         self.args: list[str] = args
         self.body: None | list[Statement] | Statement = body
+
+class Return(Statement):
+    def __init__(self, value: Expression | None = None):
+        self.value: Expression | None = value
+    
+    def dump(self, indent=''):
+        result = indent + 'Return {\n'
+        if self.value is not None:
+            result += indent + INDENT + '[value]\n'
+            if isinstance(self.value, Node):
+                result += self.value.dump(indent + INDENT + INDENT)
+            else:
+                result += indent + INDENT + INDENT + str(self.value) + '\n'
+        result += indent + '}\n'
+        return result
 
 class NodeVisitor:
     def visit(self, node: Node):
@@ -270,6 +368,25 @@ class NodeVisitor:
 
     def visit_ListIdentifier(self, node: ListIdentifier):
         pass
+
+    def visit_StructDefinition(self, node: StructDefinition):
+        pass
+
+    def visit_StructLiteral(self, node: StructLiteral):
+        for arg in node.args:
+            if isinstance(arg, Node):
+                self.visit(arg)
+
+    def visit_MemberAccess(self, node: MemberAccess):
+        pass
+
+    def visit_MemberAssignment(self, node: MemberAssignment):
+        if isinstance(node.value, Node):
+            self.visit(node.value)
+
+    def visit_Return(self, node: Return):
+        if isinstance(node.value, Node):
+            self.visit(node.value)
 
     def visit_error(self, node: Node):
         raise TypeError(f'Method visit_{type(node).__name__} is not defined')

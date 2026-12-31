@@ -29,6 +29,37 @@
     },
     {
       "isStage": false,
+      "name": "Empty Sprite",
+      "variables": {},
+      "lists": {},
+      "broadcasts": {},
+      "blocks": {},
+      "comments": {},
+      "currentCostume": 0,
+      "costumes": [
+        {
+          "name": "Costume 1",
+          "bitmapResolution": 1,
+          "dataFormat": "svg",
+          "assetId": "14e46ec3e2ba471c2adfe8f119052307",
+          "md5ext": "14e46ec3e2ba471c2adfe8f119052307.svg",
+          "rotationCenterX": 0,
+          "rotationCenterY": 0
+        }
+      ],
+      "sounds": [],
+      "volume": 100,
+      "layerOrder": 1,
+      "visible": true,
+      "x": 0,
+      "y": 0,
+      "size": 100,
+      "direction": 90,
+      "draggable": false,
+      "rotationStyle": "all around"
+    },
+    {
+      "isStage": false,
       "name": "Scratch-Language",
       "variables": {},
       "lists": {},
